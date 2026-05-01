@@ -416,6 +416,57 @@ bmap(struct inode *ip, uint bn)
     brelse(bp);
     return addr;
   }
+  
+  bn -= NINDIRECT;
+
+if(bn < NINDIRECT * NINDIRECT){
+  // 1. Lấy địa chỉ của block Doubly-Indirect từ ip->addrs[NDIRECT+1]
+  if((addr = ip->addrs[NDIRECT+1]) == 0){
+    // Nếu chưa có thì cấp phát mới
+    addr = balloc(ip->dev);
+    if(addr == 0) return 0;
+    ip->addrs[NDIRECT+1] = addr;
+  }
+  
+  // 2. Đọc cái Doubly-Indirect block đó lên RAM
+  bp = bread(ip->dev, addr);
+  a = (uint*)bp->data;
+
+  // 3. Tìm xem cái 'bn' này nó nằm ở Singly-Indirect block thứ mấy bên trong
+  // Công thức: bn chia nguyên cho NINDIRECT (256)[cite: 4]
+  int idx_singly = bn / NINDIRECT; 
+  if((addr = a[idx_singly]) == 0){
+    // Nếu tầng này chưa có, cũng phải balloc() rồi ghi log_write()
+    addr = balloc(ip->dev);
+    if(addr){
+      a[idx_singly] = addr;
+      log_write(bp);
+    }
+  }
+  // Đọc xong tầng 1 thì nhả ra ngay để tránh tràn buffer cache[cite: 4, 5]
+  brelse(bp); 
+
+  if(addr == 0) return 0;
+
+  // 4. Giờ 'addr' đang là địa chỉ của cái Singly-Indirect block con[cite: 4]
+  // M đọc nó lên lần nữa để tìm cái Data block thật sự[cite: 4, 5]
+  bp = bread(ip->dev, addr);
+  a = (uint*)bp->data;
+
+  // Công thức tìm data block: bn chia dư cho NINDIRECT[cite: 4]
+  int idx_data = bn % NINDIRECT;
+  if((addr = a[idx_data]) == 0){
+    addr = balloc(ip->dev);
+    if(addr){
+      a[idx_data] = addr;
+      log_write(bp);
+    }
+  }
+  // Nhớ nhả buffer của tầng này ra[cite: 4, 5]
+  brelse(bp);
+  
+  return addr; // Trả về địa chỉ disk block cuối cùng tìm được[cite: 4, 5]
+}
 
   panic("bmap: out of range");
 }
@@ -425,9 +476,9 @@ bmap(struct inode *ip, uint bn)
 void
 itrunc(struct inode *ip)
 {
-  int i, j;
-  struct buf *bp;
-  uint *a;
+  int i, j, k;
+  struct buf *bp, *bp2;
+  uint *a, *a2;
 
   for(i = 0; i < NDIRECT; i++){
     if(ip->addrs[i]){
@@ -446,6 +497,31 @@ itrunc(struct inode *ip)
     brelse(bp);
     bfree(ip->dev, ip->addrs[NDIRECT]);
     ip->addrs[NDIRECT] = 0;
+  }
+
+  // === Giải phóng doubly-indirect blocks ===
+  if(ip->addrs[NDIRECT+1]){
+    bp = bread(ip->dev, ip->addrs[NDIRECT+1]); // Mở cửa nhà doubly
+    a = (uint*)bp->data;
+    
+    for(j = 0; j < NINDIRECT; j++){
+      if(a[j]){
+        bp2 = bread(ip->dev, a[j]); // Mở cửa nhà singly
+        a2 = (uint*)bp2->data;
+        
+        // Vòng lặp thứ 3 để xóa sạch data block bên trong singly
+        for(k = 0; k < NINDIRECT; k++){
+          if(a2[k]){
+            bfree(ip->dev, a2[k]); // Xóa data block
+          }
+        }
+        brelse(bp2);             // Xong nhà singly thì đóng cửa lại (nhả buffer)
+        bfree(ip->dev, a[j]);    // Đập bỏ luôn cái nhà singly
+      }
+    }
+    brelse(bp);                             // Xong hết các nhà singly thì đóng cửa nhà doubly
+    bfree(ip->dev, ip->addrs[NDIRECT+1]);   // Đập nát nhà doubly
+    ip->addrs[NDIRECT+1] = 0;               // Xóa dấu vết trong sổ đỏ (inode)
   }
 
   ip->size = 0;
